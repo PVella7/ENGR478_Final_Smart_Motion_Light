@@ -1,0 +1,543 @@
+#include "stm32l476xx.h"
+
+#include <stdint.h>
+
+
+
+#ifndef CORE_CLK_HZ
+
+#define CORE_CLK_HZ 4000000u // assume 4 MHz core if SystemCoreClock not used
+
+#endif
+
+
+
+/* -------- behavior settings -------- */
+
+#define PWM_TOP 1000u
+
+
+
+// OLD:
+
+// #define HOLD_MS 5000u // stay ON 5 s after last motion (tweak this)
+
+// NEW: two-stage timeout for low power mode // <<< CHANGED
+
+#define FULL_ON_MS 5000u // 0–5 s since last motion: full brightness // <<< CHANGED
+
+#define DIM_ON_MS 10000u // 5–10 s since last motion: 50% brightness // <<< CHANGED
+
+
+
+#define PIR_DEBOUNCE_MS 200u
+
+#define FADE_INTERVAL_MS 5u
+
+#define FADE_STEP 15u
+
+
+
+/* LDR gate: 0 = ignore LDR (always allowed), 1 = only when dark */
+
+#define USE_LDR_GATE 0
+
+#define DARK_ENTER_ADC 1200u
+
+#define DARK_EXIT_ADC 1600u
+
+
+
+/* -------- timebase -------- */
+
+static volatile uint32_t g_ms_ticks = 0;
+
+void SysTick_Handler(void){ g_ms_ticks++; }
+
+static inline uint32_t millis(void){ return g_ms_ticks; }
+
+
+
+/* -------- motion / state -------- */
+
+static volatile uint32_t last_motion_ms = 0;
+
+static volatile uint32_t last_pir_ms = 0;
+
+
+
+static uint16_t cur = 0;
+
+static uint16_t target = 0;
+
+static uint8_t is_dark = 1;
+
+
+
+/* ===== onboard LED (LD2) PA5: blink on motion ===== */
+
+static void led2_init(void){
+
+RCC->AHB2ENR |= RCC_AHB2ENR_GPIOAEN;
+
+GPIOA->MODER &= ~(3u << (5*2));
+
+GPIOA->MODER |= (1u << (5*2)); // PA5 output
+
+}
+
+static inline void led2_toggle(void){ GPIOA->ODR ^= (1u<<5); }
+
+
+
+/* ===== helper: APB1 timer clock ===== */
+
+static inline uint32_t apb1_timer_clk_hz(void){
+
+return CORE_CLK_HZ;
+
+}
+
+
+
+/* ===== PWM: TIM2 CH2+CH3, TIM3 CH1 =====
+
+PB3 -> TIM2_CH2 (Red)
+
+PB4 -> TIM3_CH1 (Green)
+
+PB10 -> TIM2_CH3 (Blue)
+
+*/
+
+static void pwm_init_tim2_tim3(void)
+
+{
+
+RCC->AHB2ENR |= RCC_AHB2ENR_GPIOBEN;
+
+RCC->APB1ENR1 |= RCC_APB1ENR1_TIM2EN | RCC_APB1ENR1_TIM3EN;
+
+
+
+GPIOB->MODER &= ~((3u<<(3*2)) | (3u<<(4*2)) | (3u<<(10*2)));
+
+GPIOB->MODER |= ((2u<<(3*2)) | (2u<<(4*2)) | (2u<<(10*2)));
+
+
+
+GPIOB->AFR[0] &= ~((0xFu<<(3*4)) | (0xFu<<(4*4)));
+
+GPIOB->AFR[0] |= ((1u<<(3*4)) | (2u<<(4*4))); // PB3 AF1, PB4 AF2
+
+GPIOB->AFR[1] &= ~(0xFu<<((10-8)*4));
+
+GPIOB->AFR[1] |= (1u<<((10-8)*4)); // PB10 AF1
+
+
+
+uint32_t timclk = apb1_timer_clk_hz();
+
+uint32_t psc = timclk / 1000000u; // ~1 MHz tick
+
+if (psc == 0u) psc = 1u;
+
+psc -= 1u;
+
+
+
+/* TIM2: CH2 + CH3 */
+
+TIM2->PSC = psc;
+
+TIM2->ARR = PWM_TOP;
+
+TIM2->CCR2 = 0;
+
+TIM2->CCR3 = 0;
+
+
+
+TIM2->CCMR1 &= ~(TIM_CCMR1_OC2M | TIM_CCMR1_CC2S);
+
+TIM2->CCMR1 |= (6u<<TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
+
+TIM2->CCMR2 &= ~(TIM_CCMR2_OC3M | TIM_CCMR2_CC3S);
+
+TIM2->CCMR2 |= (6u<<TIM_CCMR2_OC3M_Pos) | TIM_CCMR2_OC3PE;
+
+
+
+TIM2->CCER |= TIM_CCER_CC2E | TIM_CCER_CC3E;
+
+TIM2->CR1 |= TIM_CR1_ARPE;
+
+TIM2->EGR = TIM_EGR_UG;
+
+TIM2->CR1 |= TIM_CR1_CEN;
+
+
+
+/* TIM3: CH1 */
+
+TIM3->PSC = psc;
+
+TIM3->ARR = PWM_TOP;
+
+TIM3->CCR1 = 0;
+
+
+
+TIM3->CCMR1 &= ~(TIM_CCMR1_OC1M | TIM_CCMR1_CC1S);
+
+TIM3->CCMR1 |= (6u<<TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE;
+
+
+
+TIM3->CCER |= TIM_CCER_CC1E;
+
+TIM3->CR1 |= TIM_CR1_ARPE;
+
+TIM3->EGR = TIM_EGR_UG;
+
+TIM3->CR1 |= TIM_CR1_CEN;
+
+}
+
+
+
+/* set all RGB same -> white */
+
+static inline void set_white(uint16_t level)
+
+{
+
+if (level > PWM_TOP) level = PWM_TOP;
+
+TIM2->CCR2 = level; // R
+
+TIM3->CCR1 = level; // G
+
+TIM2->CCR3 = level; // B
+
+}
+
+
+
+/* ===== ADC: PA0 / ADC1_IN5 (only if we use LDR) ===== */
+
+#if USE_LDR_GATE
+
+static void adc_init_pa0_in5(void)
+
+{
+
+RCC->AHB2ENR |= RCC_AHB2ENR_GPIOAEN | RCC_AHB2ENR_ADCEN;
+
+
+
+RCC->CCIPR &= ~RCC_CCIPR_ADCSEL;
+
+#ifdef RCC_CCIPR_ADCSEL_0
+
+RCC->CCIPR |= (RCC_CCIPR_ADCSEL_0 | RCC_CCIPR_ADCSEL_1); // SYSCLK
+
+#endif
+
+
+
+GPIOA->MODER |= (3u<<(0*2));
+
+GPIOA->PUPDR &= ~(3u<<(0*2));
+
+
+
+ADC123_COMMON->CCR &= ~ADC_CCR_PRESC;
+
+#ifdef ADC_CCR_PRESC_0
+
+ADC123_COMMON->CCR |= ADC_CCR_PRESC_0; // /4
+
+#endif
+
+
+
+ADC1->CR &= ~ADC_CR_DEEPPWD;
+
+ADC1->CR |= ADC_CR_ADVREGEN;
+
+for (volatile uint32_t i=0; i<10000; i++) { __NOP(); }
+
+
+
+ADC1->CR &= ~ADC_CR_ADEN;
+
+ADC1->CR |= ADC_CR_ADCAL;
+
+while (ADC1->CR & ADC_CR_ADCAL) {}
+
+
+
+ADC1->SMPR1 &= ~(7u<<ADC_SMPR1_SMP5_Pos);
+
+ADC1->SMPR1 |= (7u<<ADC_SMPR1_SMP5_Pos);
+
+
+
+ADC1->SQR1 &= ~(ADC_SQR1_L | ADC_SQR1_SQ1);
+
+ADC1->SQR1 |= (5u<<ADC_SQR1_SQ1_Pos);
+
+
+
+ADC1->ISR |= ADC_ISR_ADRDY;
+
+ADC1->CR |= ADC_CR_ADEN;
+
+while (!(ADC1->ISR & ADC_ISR_ADRDY)) {}
+
+}
+
+static uint16_t adc_read(void)
+
+{
+
+ADC1->CR |= ADC_CR_ADSTART;
+
+while (!(ADC1->ISR & ADC_ISR_EOC)) {}
+
+return (uint16_t)ADC1->DR;
+
+}
+
+#endif
+
+
+
+/* ===== PIR EXTI: PA10 rising edge ===== */
+
+static void pir_exti_init_pa10(void)
+
+{
+
+RCC->AHB2ENR |= RCC_AHB2ENR_GPIOAEN;
+
+RCC->APB2ENR |= RCC_APB2ENR_SYSCFGEN;
+
+
+
+GPIOA->MODER &= ~(3u<<(10*2));
+
+GPIOA->PUPDR &= ~(3u<<(10*2));
+
+GPIOA->PUPDR |= (2u<<(10*2)); // pulldown
+
+
+
+SYSCFG->EXTICR[2] &= ~(0xFu<<((10-8)*4)); // EXTI10 <- PA10
+
+
+
+EXTI->IMR1 |= (1u<<10);
+
+EXTI->RTSR1 |= (1u<<10); // rising
+
+EXTI->FTSR1 &= ~(1u<<10);
+
+
+
+NVIC_SetPriority(EXTI15_10_IRQn, 2);
+
+NVIC_EnableIRQ(EXTI15_10_IRQn);
+
+}
+
+
+
+/* On PIR rising edge: mark "motion now" time, blink LED2 */
+
+void EXTI15_10_IRQHandler(void)
+
+{
+
+if (EXTI->PR1 & (1u<<10)) {
+
+EXTI->PR1 = (1u<<10);
+
+
+
+uint32_t now = millis();
+
+if ((now - last_pir_ms) >= PIR_DEBOUNCE_MS) {
+
+last_pir_ms = now;
+
+last_motion_ms = now; // update last motion timestamp
+
+led2_toggle(); // debugging: blink on motion start
+
+}
+
+}
+
+}
+
+
+
+int main(void)
+
+{
+
+/* 1ms SysTick */
+
+SysTick->LOAD = (CORE_CLK_HZ/1000u) - 1u;
+
+SysTick->VAL = 0;
+
+SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk |
+
+SysTick_CTRL_TICKINT_Msk |
+
+SysTick_CTRL_ENABLE_Msk;
+
+
+
+led2_init();
+
+pwm_init_tim2_tim3();
+
+pir_exti_init_pa10();
+
+
+
+#if USE_LDR_GATE
+
+adc_init_pa0_in5();
+
+uint16_t a0 = adc_read();
+
+is_dark = (a0 < DARK_ENTER_ADC) ? 1u : 0u;
+
+#else
+
+is_dark = 1; // LDR gate disabled, always "allowed"
+
+#endif
+
+
+
+set_white(0);
+
+
+
+uint32_t last_fade_ms = 0;
+
+#if USE_LDR_GATE
+
+uint32_t last_adc_ms = 0;
+
+#endif
+
+
+
+while (1)
+
+{
+
+uint32_t now = millis();
+
+
+
+#if USE_LDR_GATE
+
+/* update darkness if using LDR */
+
+if ((now - last_adc_ms) >= 100u) {
+
+last_adc_ms = now;
+
+uint16_t a = adc_read();
+
+if (!is_dark && (a < DARK_ENTER_ADC)) is_dark = 1;
+
+else if (is_dark && (a > DARK_EXIT_ADC)) is_dark = 0;
+
+}
+
+#endif
+
+
+
+/* NEW: multi-stage low power behavior based on time since last motion */ // <<< CHANGED
+
+uint32_t inactive_ms = now - last_motion_ms; // <<< CHANGED
+
+uint16_t desired = 0; // <<< CHANGED
+
+
+
+if (inactive_ms < FULL_ON_MS) { // 0–5 s: 100% // <<< CHANGED
+
+desired = PWM_TOP;
+
+} else if (inactive_ms < DIM_ON_MS) { // 5–10 s: 50% // <<< CHANGED
+
+desired = (uint16_t)((PWM_TOP * 3u) / 10u);
+
+} else { // >10 s: off // <<< CHANGED
+
+desired = 0;
+
+}
+
+
+
+#if USE_LDR_GATE
+
+if (is_dark) // <<< CHANGED
+
+target = desired; // <<< CHANGED
+
+else
+
+target = 0;
+
+#else
+
+target = desired; // <<< CHANGED
+
+#endif
+
+
+
+/* soft fade toward target */
+
+if ((now - last_fade_ms) >= FADE_INTERVAL_MS) {
+
+last_fade_ms = now;
+
+
+
+if (cur < target) {
+
+uint16_t n = cur + FADE_STEP;
+
+cur = (n > target) ? target : n;
+
+set_white(cur);
+
+} else if (cur > target) {
+
+uint16_t n = (cur > FADE_STEP) ? (cur - FADE_STEP) : 0u;
+
+cur = (n < target) ? target : n;
+
+set_white(cur);
+
+}
+
+}
+
+}
+
+}
